@@ -99,6 +99,13 @@ class _GamepadMonitor:
                     import pygame as pygame_module
                     pygame = pygame_module
                 if not initialized:
+                    # pygame-ce event.pump/get require SDL_INIT_VIDEO. Initialize
+                    # it on this same monitor thread; no visible window is needed.
+                    display = getattr(pygame, "display", None)
+                    if display is not None and not display.get_init():
+                        display.init()
+                        self._log("gamepad monitor_display_initialized thread=%s",
+                                  threading.current_thread().name)
                     pygame.joystick.init()
                     initialized = True
                 if not reported_hint:
