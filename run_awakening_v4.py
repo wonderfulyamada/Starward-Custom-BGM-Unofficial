@@ -25,6 +25,7 @@ class Shadow:
         self.jobs = queue.Queue(1)
         self.transitions = queue.Queue(128)
         self.stop = threading.Event()
+        self.hook_lock = threading.RLock()
         self.rows = self.dropped = self.errors = self.transition_drops = 0
         self.review_frames = self.review_bytes = self.invalid_features = 0
         self.failure = None
@@ -33,10 +34,11 @@ class Shadow:
         self.thread.start()
 
     def step(self, frame, timestamp, state, scores, burst):
-        try:
-            self._step(frame, timestamp, state, scores, burst)
-        except Exception as exc:
-            self.disable_hook(exc)
+        with self.hook_lock:
+            try:
+                self._step(frame, timestamp, state, scores, burst)
+            except Exception as exc:
+                self.disable_hook(exc)
         return None
 
     def disable_hook(self, exc):
@@ -68,10 +70,11 @@ class Shadow:
         return None
 
     def after_update(self, timestamp, state, previous, scores, burst):
-        try:
-            self._after_update(timestamp, state, previous, scores, burst)
-        except Exception as exc:
-            self.disable_hook(exc)
+        with self.hook_lock:
+            try:
+                self._after_update(timestamp, state, previous, scores, burst)
+            except Exception as exc:
+                self.disable_hook(exc)
 
     def _after_update(self, timestamp, state, previous, scores, burst):
         if self.stop.is_set() or self.failure or self.hook_failure:
@@ -87,6 +90,7 @@ class Shadow:
     def analyze(self, frame, row):
         started = time.perf_counter()
         row["model_status"] = "disabled" if self.classifier is None else "unavailable"
+        v = None
         try:
             obs, detail = self.research.analyze(frame)
             v = vector(detail["scores"])
@@ -96,13 +100,17 @@ class Shadow:
                        source_shape=detail.get("source_shape"))
             if v is None:
                 self.invalid_features += 1
-            elif self.classifier is not None:
-                row["local_model_score"] = predict(self.classifier, v)
-                row["model_status"] = "scored"
         except Exception as exc:
             self.errors += 1
             row["error_type"] = type(exc).__name__
-            row["model_status"] = "error"
+        if self.classifier is not None and v is not None and not row.get("error_type"):
+            try:
+                row["local_model_score"] = predict(self.classifier, v)
+                row["model_status"] = "scored"
+            except Exception as exc:
+                self.errors += 1
+                row["model_error_type"] = type(exc).__name__
+                row["model_status"] = "error"
         row["events"] = {}
         for mode, timeline in self.timelines.items():
             if mode == "model" and self.classifier is None:
@@ -169,8 +177,9 @@ class Shadow:
                 archive.close()
 
     def close(self):
-        self.latch.configure(reset=True)
-        self.stop.set()
+        with self.hook_lock:
+            self.stop.set()
+            self.latch.configure(reset=True)
         self.thread.join(5)
         return not self.thread.is_alive()
 
