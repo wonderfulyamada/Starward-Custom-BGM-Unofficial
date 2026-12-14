@@ -50,7 +50,7 @@ class StartEvidence:
             self.first, self.count = t, 0
         self.last = t
         self.count += 1
-        return self.count >= MIN_SAMPLES and t-self.first >= MIN_HUD_SECONDS
+        return self.count >= MIN_SAMPLES and t-self.first+1e-9 >= MIN_HUD_SECONDS
 
 
 def waiting(state):
@@ -86,7 +86,6 @@ def install(main, state_class):
     @wraps(original_frame)
     def process_frame(frame, timestamp, cfg, detector, state, show_debug):
         gate = evidence_for(state)
-        before = state.state
         # Keep the original GO/result/awakening handling authoritative.
         result = original_frame(frame, timestamp, cfg, detector, state, show_debug)
         if not waiting(state):
