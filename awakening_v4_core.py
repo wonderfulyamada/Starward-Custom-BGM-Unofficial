@@ -48,6 +48,7 @@ class InputLatch:
                 return
             if self.last_feed is not None and (now < self.last_feed or now-self.last_feed > .25):
                 self.devices.clear()
+                self.events.clear()
             self.last_feed = now
             for device in tuple(self.devices):
                 if device not in snapshots:
@@ -163,11 +164,8 @@ class Sampler:
             self.match += 1
             self.active, self.arm, self.last, self.config = True, None, None, None
         self.state = state
-        return active
-
-    def select(self, t, state, tracking=False):
-        if not self.boundary(state):
-            return None
+        if not active:
+            return False
         assist = getattr(state, "input_assist", None)
         cfg = getattr(assist, "cfg", {})
         keys = tuple(sorted(assist.buttons)) if getattr(assist, "enabled", False) else ()
@@ -176,7 +174,12 @@ class Sampler:
         if config != self.config:
             self.latch.configure(keys, grace, reset=True)
             self.config, self.arm = config, None
-        event = self.latch.latest(t) if keys else None
+        return True
+
+    def select(self, t, state, tracking=False):
+        if not self.boundary(state):
+            return None
+        event = self.latch.latest(t) if self.config[0] else None
         fresh = event is not None and event != self.arm
         if fresh:
             self.arm = event
