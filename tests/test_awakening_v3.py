@@ -128,5 +128,80 @@ class WorkerTests(unittest.TestCase):
             self.assertIsNone(rows[0]["temporal_candidate"])
             self.assertEqual(sh.errors,0)
 
+class IntegrationTests(unittest.TestCase):
+    def test_training_excludes_validation_reference_group_and_unknown(self):
+        import sys
+        from unittest.mock import patch
+        from run_awakening_v3 import train
+        calls = []
+        class FakeModel:
+            def __init__(self, frames, exclude_group=None):
+                calls.append(exclude_group)
+                self.geometry = NS(classify=self.classify)
+            def classify(self, frame):
+                local = int(frame[0,0,0]) == 200
+                return ("awakening" if local else "unknown", "local" if local else None,
+                        dict.fromkeys(FEATURES, .9 if local else .1))
+        def frame(path):
+            n = int(path.stem[6:])
+            a = np.zeros((64,64,3),dtype=np.uint8)
+            a[:32,:32] = 200 if n % 2 else 40
+            return a
+        groups = {"a": (), "b": (), "c": ()}
+        mod = NS(ResearchModel=FakeModel, REFERENCE_GROUPS=groups, normalize_frame=lambda x:x)
+        reader = NS(load_frame=frame)
+        with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules, {
+                "bgm_research_v2.model":mod, "bgm_research_v2.gauge_reader":reader}):
+            root = Path(d)
+            rows = []
+            for n,g in enumerate(groups):
+                for j in (1,2):
+                    rows.append(dict(evaluation_group=g,frame_id=f"frame-{n*2+j:08}.png",
+                                     cutin_visible="positive" if j==1 else "negative",
+                                     cutin_owner="local" if j==1 else None))
+            rows.append(dict(evaluation_group="a",frame_id="frame-00000099.png",cutin_visible="unknown"))
+            labels=root/"labels.jsonl"
+            labels.write_text("\n".join(map(json.dumps,rows)),encoding="utf8")
+            destination=root/"model.json"
+            train(root,labels,destination)
+            data=json.loads(destination.read_text())
+            self.assertEqual(calls,["a","b","c",None])
+            self.assertEqual(data["report"]["usable"],6)
+            self.assertEqual(len(data["report"]["folds"]),3)
+            self.assertTrue(all(f["candidate"]=={"tp":1,"tn":1,"fp":0,"fn":0} for f in data["report"]["folds"]))
+            with self.assertRaises(FileExistsError):
+                train(root,labels,destination)
+
+    def test_launcher_preserves_legacy_bridge_and_archives_transitions(self):
+        import sys
+        import zipfile
+        from unittest.mock import patch
+        import run_awakening_v3 as v3
+        class FakeModel:
+            def __init__(self, frames):
+                pass
+            def analyze(self, frame):
+                return {"gauge":0,"hud_visible":True}, {"scores":dict.fromkeys(FEATURES,.1),
+                    "presentation":"unknown","owner_candidate":None}
+        prior = object()
+        app = NS(VisualBridge=prior)
+        def gui_launch(debug):
+            bridge = app.VisualBridge.from_env()
+            st = state()
+            self.assertIsNone(bridge.step(None,1,st,None,NS()))
+            bridge.after_update(1,st,"READY",None,NS())
+        with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules,{
+                "main":app,"gui":NS(launch=gui_launch),
+                "bgm_research_v2.model":NS(ResearchModel=FakeModel)}), patch.object(v3,"__file__",str(Path(d)/"run.py")):
+            self.assertEqual(v3.launch(Path(d),None),0)
+            self.assertIs(app.VisualBridge,prior)
+            archives=list((Path(d)/"diagnostics").glob("*.zip"))
+            self.assertEqual(len(archives),1)
+            with zipfile.ZipFile(archives[0]) as z:
+                rows=[json.loads(line) for line in z.read(next(n for n in z.namelist() if n.endswith(".jsonl"))).splitlines()]
+            self.assertTrue(any(row.get("type")=="legacy_transition" for row in rows))
+            self.assertTrue(any(row.get("match")==1 for row in rows))
+
+
 if __name__ == "__main__":
     unittest.main()
