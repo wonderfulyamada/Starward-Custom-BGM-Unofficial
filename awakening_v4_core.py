@@ -20,16 +20,19 @@ class InputLatch:
         self.devices = {}
         self.last_feed = None
         self.events = deque(maxlen=128)
+        self.journal = deque(maxlen=512)
+        self.journal_drops = 0
+        self.match = None
         self.seq = 0
         self.overwrites = 0
         self.faults = 0
 
-    def configure(self, required=(), grace=.25, reset=False):
+    def configure(self, required=(), grace=.25, reset=False, match=None):
         keys = frozenset(required)
         grace = max(0., min(2., float(grace)))
         with self.lock:
-            if reset or keys != self.required or grace != self.grace:
-                self.required, self.grace = keys, grace
+            if reset or keys != self.required or grace != self.grace or match != self.match:
+                self.required, self.grace, self.match = keys, grace, match
                 self.devices.clear()
                 self.events.clear()
                 self.last_feed = None
@@ -83,6 +86,9 @@ class InputLatch:
                         if len(self.events) == self.events.maxlen:
                             self.overwrites += 1
                         self.events.append((self.seq, now))
+                        if len(self.journal) == self.journal.maxlen:
+                            self.journal_drops += 1
+                        self.journal.append(dict(type="input_edge", match=self.match, episode=self.seq, t=now))
                         latched = True
                 self.devices[device][2:] = [blocked, latched]
 
@@ -99,6 +105,12 @@ class InputLatch:
                 for b in actual-held:
                     apply(device, b, True)
 
+    def drain(self):
+        with self.lock:
+            items = list(self.journal)
+            self.journal.clear()
+            return items
+
     def latest(self, timestamp):
         with self.lock:
             if self.last_feed is None or timestamp-self.last_feed > .25:
@@ -107,7 +119,7 @@ class InputLatch:
                          if 0 <= timestamp-e[1] <= ARM_SECONDS), None)
 
 
-def attach_monitor(latch, monitor_class, clock=time.monotonic):
+def attach_monitor(latch, monitor_class, clock=time.perf_counter):
     """Hook only the research launcher; preserve existing SDL and GUI behavior."""
     original = monitor_class._publish
 
@@ -172,7 +184,7 @@ class Sampler:
         grace = float(cfg.get("gamepad_awakening_grace_ms", 250))/1000
         config = (keys, grace)
         if config != self.config:
-            self.latch.configure(keys, grace, reset=True)
+            self.latch.configure(keys, grace, reset=True, match=self.match)
             self.config, self.arm = config, None
         return True
 
