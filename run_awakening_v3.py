@@ -85,12 +85,11 @@ def metrics(y, pred):
 
 
 def train(frames, labels, destination):
-    from bgm_research_v2.model import ResearchModel, REFERENCE_GROUPS
+    from bgm_research_v2.model import ResearchModel, REFERENCE_GROUPS, normalize_frame
     from bgm_research_v2.gauge_reader import load_frame
-    rows = []
-    models = {}
-    seen = set()
-    for line in Path(labels).read_text(encoding="utf-8-sig").splitlines():
+    labels = Path(labels)
+    rows, seen = [], set()
+    for line in labels.read_text(encoding="utf-8-sig").splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
@@ -104,35 +103,50 @@ def train(frames, labels, destination):
         if name in seen:
             raise ValueError("duplicate labeled frame")
         seen.add(name)
-        if group not in models:
-            models[group] = ResearchModel(frames, exclude_group=group)
-        _, detail = models[group].analyze(load_frame(Path(frames) / name))
-        v = vector(detail["scores"])
-        if v is not None:
-            rows.append((group, y, v, int(detail["presentation"] == "awakening" and
-                                        detail["owner_candidate"] == "local")))
+        rows.append((group, y, name))
     groups = sorted({r[0] for r in rows})
-    report = {"scope": "same historical capture; group holdout, not independent match validation",
-              "unit": "labeled frame, not event", "usable": len(rows),
-              "unusable_labeled_frames": len(seen) - len(rows), "folds": []}
     if len(groups) < 2:
         raise ValueError("need at least two separate evaluation groups")
-    # Exploratory group split, NOT a reference-independent outer holdout.
-    # Each example excludes its own group's template, but other-group training
-    # examples can use the validation group's template.
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError("candidate already exists; choose a new --model filename")
+    def extract(exclude):
+        research = ResearchModel(frames, exclude_group=exclude)
+        result = []
+        for group, y, name in rows:
+            frame = normalize_frame(load_frame(Path(frames) / name))
+            if frame is None:
+                continue
+            sampled = frame[::32, ::32]
+            if int(sampled.max()) - int(sampled.min()) < 5:
+                continue
+            presentation, owner, scores = research.geometry.classify(frame)
+            v = vector(scores)
+            if v is not None:
+                result.append((group, y, v, int(presentation == "awakening" and owner == "local")))
+        return result
+    report = {"scope": "historical same-capture group holdout, not independent match validation",
+              "unit": "labeled frame, not event", "labeled": len(rows), "folds": []}
     for group in groups:
-        tr, va = [r for r in rows if r[0] != group], [r for r in rows if r[0] == group]
-        if {r[1] for r in tr} != {0, 1}:
-            report["folds"].append({"group": group, "skipped": "training lacks a class"})
+        # All training and validation features use only the other groups' references.
+        # The held-out group's geometry templates never enter this fold.
+        fold = extract(group)
+        tr, va = [r for r in fold if r[0] != group], [r for r in fold if r[0] == group]
+        if {r[1] for r in tr} != {0, 1} or not va:
+            report["folds"].append({"group": group, "skipped": "missing usable validation or training class"})
             continue
         model = fit([r[2] for r in tr], [r[1] for r in tr])
         truth = [r[1] for r in va]
         report["folds"].append({"group": group, "n": len(va),
+            "unusable_validation": sum(r[0] == group for r in rows) - len(va),
             "baseline": metrics(truth, [r[3] for r in va]),
             "candidate": metrics(truth, [int(predict(model, r[2]) >= THRESHOLD) for r in va])})
-    model = fit([r[2] for r in rows], [r[1] for r in rows])
-    report["limitation"] = "Training fold features may use other-group reference images, including the held-out group's template; independent validation is still required. Candidate only."
-    destination = Path(destination)
+        print("Completed holdout:", group, flush=True)
+    final = extract(None)
+    model = fit([r[2] for r in final], [r[1] for r in final])
+    report["usable"] = len(final)
+    report["unusable_labeled_frames"] = len(rows) - len(final)
+    report["limitation"] = "Historical groups and rules were developed on the same capture. Scores are not calibrated probabilities; verify independent matches and event timing before promotion."
     destination.parent.mkdir(exist_ok=True)
     with destination.open("x", encoding="utf8") as f:
         json.dump({"model": model, "report": report}, f, indent=2, allow_nan=False)
