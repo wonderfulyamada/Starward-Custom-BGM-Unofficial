@@ -28,6 +28,10 @@ class Shadow:
         self.hook_lock = threading.RLock()
         self.rows = self.dropped = self.errors = self.transition_drops = 0
         self.review_frames = self.review_bytes = self.invalid_features = 0
+        self.waiting_rows = self.active_rows = 0
+        self.waiting_state = None
+        self.waiting_last = None
+        self.waiting_go_max = 0.0
         self.failure = None
         self.hook_failure = None
         self.thread = threading.Thread(target=self.work, daemon=True, name="AwakeningV4")
@@ -51,6 +55,25 @@ class Shadow:
         if self.stop.is_set() or self.failure or self.hook_failure:
             return None
         row = self.sampler.select(timestamp, state, self.tracking == self.sampler.match)
+        if row is None and state.state in (state.IDLE, state.RESULT):
+            if self.waiting_state is not state:
+                self.waiting_state = state
+                self.waiting_last = None
+                self.waiting_go_max = 0.0
+            self.waiting_go_max = max(self.waiting_go_max, float(getattr(scores, "go", 0.0)))
+            if self.waiting_last is None or timestamp-self.waiting_last >= 1.0:
+                gate = getattr(state, "_start_recovery", None)
+                row = dict(t=float(timestamp), match=0, state=str(state.state), phase="waiting",
+                           armed=False, episode=None, input_t=None,
+                           go_peak=self.waiting_go_max,
+                           go_threshold=getattr(state, "cfg", {}).get("go_threshold"),
+                           hint_t=getattr(gate, "hint_at", None),
+                           recovery_hud_count=getattr(gate, "count", 0))
+                self.waiting_last = timestamp
+                self.waiting_go_max = 0.0
+        elif row is not None:
+            self.waiting_state = None
+            row["phase"] = "battle"
         if row is not None:
             row.update(legacy_hud=bool(getattr(burst, "hud_observable", False)),
                        legacy_glow=getattr(burst, "glow_classification", None),
@@ -79,6 +102,8 @@ class Shadow:
     def _after_update(self, timestamp, state, previous, scores, burst):
         if self.stop.is_set() or self.failure or self.hook_failure:
             return
+        if previous in (state.IDLE, state.RESULT) and state.state in (state.BATTLE, state.READY, state.AWAKENING):
+            self.sampler.boundary(state)
         if previous != state.state:
             try:
                 self.transitions.put_nowait(dict(type="legacy_transition", t=float(timestamp),
@@ -112,11 +137,12 @@ class Shadow:
                 row["model_error_type"] = type(exc).__name__
                 row["model_status"] = "error"
         row["events"] = {}
-        for mode, timeline in self.timelines.items():
-            if mode == "model" and self.classifier is None:
-                continue
-            row["events"][mode] = timeline.step(row)
-        self.tracking = row["match"] if any(t.started is not None for t in self.timelines.values()) else None
+        if row.get("phase") != "waiting":
+            for mode, timeline in self.timelines.items():
+                if mode == "model" and self.classifier is None:
+                    continue
+                row["events"][mode] = timeline.step(row)
+            self.tracking = row["match"] if any(t.started is not None for t in self.timelines.values()) else None
         row["duration_ms"] = round((time.perf_counter()-started)*1000, 3)
         row["queue_age_ms"] = round(max(0., time.perf_counter()-row["t"])*1000, 3)
         row["dropped"] = self.dropped
@@ -169,6 +195,10 @@ class Shadow:
                         self.save_review(archive, frame, row)
                     write(row)
                     self.rows += 1
+                    if row.get("phase") == "waiting":
+                        self.waiting_rows += 1
+                    else:
+                        self.active_rows += 1
         except Exception as exc:
             self.failure = type(exc).__name__
             print("AWAKENING V4 RECORDING STOPPED:", self.failure, file=sys.stderr, flush=True)
@@ -184,7 +214,8 @@ class Shadow:
         return not self.thread.is_alive()
 
     def summary(self, joined):
-        return dict(rows=self.rows, dropped=self.dropped, errors=self.errors,
+        return dict(rows=self.rows, waiting_rows=self.waiting_rows, active_rows=self.active_rows,
+                    dropped=self.dropped, errors=self.errors,
                     transition_drops=self.transition_drops, invalid_features=self.invalid_features,
                     input_edges=self.latch.seq, input_overwrites=self.latch.overwrites,
                     input_faults=self.latch.faults, input_journal_drops=self.latch.journal_drops,
@@ -193,7 +224,7 @@ class Shadow:
                     model_enabled=self.classifier is not None, mode="shadow")
 
 
-def launch(frames, model_file=None, review_frames=False):
+def launch(frames, model_file=None, review_frames=False, recover_start=False):
     import main
     from gamepad_input import _GamepadMonitor
     from bgm_research_v2.model import ResearchModel
@@ -223,15 +254,23 @@ def launch(frames, model_file=None, review_frames=False):
     print("AWAKENING V4 DIAGNOSTICS READY:", log, flush=True)
     if review:
         print("LOCAL REVIEW ONLY (may contain visible game/overlay data):", review, flush=True)
+    restore_recovery = lambda: None
     try:
+        if recover_start:
+            from battle_start_recovery import install
+            from state_machine import BattleStateMachine
+            restore_recovery = install(main, BattleStateMachine)
+            print("BATTLE START RECOVERY ENABLED", flush=True)
         from gui import launch as gui_launch
         gui_launch(debug=True)
     finally:
+        restore_recovery()
         main.VisualBridge = previous
         restore()
         joined = shadow.close()
         data = shadow.summary(joined)
         data["session"] = stamp
+        data["start_recovery_enabled"] = recover_start
         status.write_text(json.dumps(data, indent=2), encoding="utf8")
         if joined:
             archive = out / f"awakening-v4-session-{stamp}.zip"
@@ -241,7 +280,7 @@ def launch(frames, model_file=None, review_frames=False):
             print("AWAKENING V4 SESSION:", archive, data, flush=True)
         else:
             print("Worker still running; raw logs retained.", file=sys.stderr, flush=True)
-    return 0 if (joined and shadow.rows and not shadow.failure and not shadow.hook_failure
+    return 0 if (joined and shadow.active_rows and not shadow.failure and not shadow.hook_failure
                  and not shadow.errors and not shadow.transition_drops and not shadow.latch.journal_drops
                  and not shadow.latch.faults) else 2
 
@@ -253,13 +292,14 @@ def main_cli():
     p.add_argument("--labels", type=Path, default=research/"outputs/starward-session-analysis/manual-visual-labels.jsonl")
     p.add_argument("--model", type=Path)
     p.add_argument("--train", action="store_true")
+    p.add_argument("--recover-start", action="store_true", help="enable guarded battle-start HUD recovery")
     p.add_argument("--review-frames", action="store_true", help="save a separate local-only bounded review ZIP")
     a = p.parse_args()
     if a.train:
         output = a.model or Path(__file__).resolve().parent/"diagnostics/awakening-v4-candidate.json"
         train(a.frames, a.labels, output)
         return 0
-    return launch(a.frames, a.model, a.review_frames)
+    return launch(a.frames, a.model, a.review_frames, a.recover_start)
 
 
 if __name__ == "__main__":
