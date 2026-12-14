@@ -117,6 +117,16 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(hud_evidence(normal(),None))
         self.assertTrue(hud_evidence(normal(),object()))
 
+    def test_recalibration_recovers_after_invalid_hud(self):
+        self.state.handle_log_event(0,"BATTLE_HINT")
+        self.detector.burst=normal(hud_observable=False)
+        self.frames([1+i*.2 for i in range(46)])
+        self.assertGreaterEqual(self.detector.resets,2)
+        self.assertEqual(self.state.state,"IDLE")
+        self.detector.burst=normal()
+        self.frames([11+i*.2 for i in range(10)])
+        self.assertEqual(self.state.state,"BATTLE")
+
     def test_probe_failure_preserves_legacy_go(self):
         self.state.handle_log_event(0,"BATTLE_HINT")
         def fail(*a,**k):
