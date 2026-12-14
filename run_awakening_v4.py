@@ -28,11 +28,25 @@ class Shadow:
         self.rows = self.dropped = self.errors = self.transition_drops = 0
         self.review_frames = self.review_bytes = self.invalid_features = 0
         self.failure = None
+        self.hook_failure = None
         self.thread = threading.Thread(target=self.work, daemon=True, name="AwakeningV4")
         self.thread.start()
 
     def step(self, frame, timestamp, state, scores, burst):
-        if self.stop.is_set() or self.failure:
+        try:
+            self._step(frame, timestamp, state, scores, burst)
+        except Exception as exc:
+            self.disable_hook(exc)
+        return None
+
+    def disable_hook(self, exc):
+        if self.hook_failure is None:
+            self.hook_failure = type(exc).__name__
+            self.latch.configure(reset=True)
+            print("AWAKENING V4 HOOK DISABLED:", self.hook_failure, file=sys.stderr, flush=True)
+
+    def _step(self, frame, timestamp, state, scores, burst):
+        if self.stop.is_set() or self.failure or self.hook_failure:
             return None
         row = self.sampler.select(timestamp, state, self.tracking == self.sampler.match)
         if row is not None:
@@ -54,7 +68,13 @@ class Shadow:
         return None
 
     def after_update(self, timestamp, state, previous, scores, burst):
-        if self.stop.is_set() or self.failure:
+        try:
+            self._after_update(timestamp, state, previous, scores, burst)
+        except Exception as exc:
+            self.disable_hook(exc)
+
+    def _after_update(self, timestamp, state, previous, scores, burst):
+        if self.stop.is_set() or self.failure or self.hook_failure:
             return
         if previous != state.state:
             try:
@@ -121,7 +141,11 @@ class Shadow:
                     if f.tell()+len(line.encode("utf8"))+1 > 20_000_000:
                         raise RuntimeError("diagnostic size limit reached")
                     f.write(line)
-                while not self.stop.is_set() or not self.jobs.empty() or not self.transitions.empty():
+                while True:
+                    for event in self.latch.drain():
+                        write(event)
+                    if self.stop.is_set() and self.jobs.empty() and self.transitions.empty():
+                        break
                     for _ in range(128):
                         try:
                             event = self.transitions.get_nowait()
@@ -145,6 +169,7 @@ class Shadow:
                 archive.close()
 
     def close(self):
+        self.latch.configure(reset=True)
         self.stop.set()
         self.thread.join(5)
         return not self.thread.is_alive()
@@ -153,7 +178,8 @@ class Shadow:
         return dict(rows=self.rows, dropped=self.dropped, errors=self.errors,
                     transition_drops=self.transition_drops, invalid_features=self.invalid_features,
                     input_edges=self.latch.seq, input_overwrites=self.latch.overwrites,
-                    input_faults=self.latch.faults, worker_failure=self.failure, worker_joined=joined,
+                    input_faults=self.latch.faults, input_journal_drops=self.latch.journal_drops,
+                    hook_failure=self.hook_failure, worker_failure=self.failure, worker_joined=joined,
                     review_frames=self.review_frames, review_bytes=self.review_bytes,
                     model_enabled=self.classifier is not None, mode="shadow")
 
@@ -176,7 +202,7 @@ def launch(frames, model_file=None, review_frames=False):
     status = out / f"awakening-v4-{stamp}.json"
     review = out / f"awakening-v4-LOCAL-REVIEW-{stamp}.zip" if review_frames else None
     with log.open("x", encoding="utf8") as f:
-        f.write(json.dumps(dict(type="session_start", mode="shadow", model=classifier is not None))+"\n")
+        f.write(json.dumps(dict(type="session_start", session=stamp, mode="shadow", model=classifier is not None))+"\n")
     shadow = Shadow(research, classifier, log, review)
     restore = attach_monitor(shadow.latch, _GamepadMonitor)
     previous = main.VisualBridge
@@ -196,6 +222,7 @@ def launch(frames, model_file=None, review_frames=False):
         restore()
         joined = shadow.close()
         data = shadow.summary(joined)
+        data["session"] = stamp
         status.write_text(json.dumps(data, indent=2), encoding="utf8")
         if joined:
             archive = out / f"awakening-v4-session-{stamp}.zip"
@@ -205,7 +232,9 @@ def launch(frames, model_file=None, review_frames=False):
             print("AWAKENING V4 SESSION:", archive, data, flush=True)
         else:
             print("Worker still running; raw logs retained.", file=sys.stderr, flush=True)
-    return 0 if joined and shadow.rows and not shadow.failure and not shadow.errors and not shadow.transition_drops else 2
+    return 0 if (joined and shadow.rows and not shadow.failure and not shadow.hook_failure
+                 and not shadow.errors and not shadow.transition_drops and not shadow.latch.journal_drops
+                 and not shadow.latch.faults) else 2
 
 
 def main_cli():
