@@ -266,6 +266,8 @@ class Shadow:
         self.timeline = TemporalEvidence()
         self.candidate_match = None
         self.jobs = queue.Queue(maxsize=1)
+        self.transitions = queue.Queue(maxsize=128)
+        self.transition_drops = 0
         self.stop = threading.Event()
         self.rows = self.dropped = self.errors = 0
         self.failure = None
@@ -273,7 +275,7 @@ class Shadow:
         self.thread.start()
 
     def step(self, frame, timestamp, state, scores, burst):
-        if self.failure is not None:
+        if self.failure is not None or self.stop.is_set():
             return None
         row = self.sampler.select(timestamp, state, self.candidate_match)
         if row is not None:
@@ -296,13 +298,29 @@ class Shadow:
                     self.dropped += 1
         return None  # Always preserve legacy playback and non-awakening logic.
 
-    def after_update(self, *args):
-        pass
+    def after_update(self, timestamp, state, previous, scores, burst):
+        if previous != state.state and not self.stop.is_set() and self.failure is None:
+            try:
+                self.transitions.put_nowait({"type": "legacy_transition", "t": float(timestamp),
+                                             "from": str(previous), "to": str(state.state)})
+            except queue.Full:
+                self.transition_drops += 1
 
     def work(self):
         try:
             with self.path.open("a", encoding="utf8", buffering=1) as f:
-                while not self.stop.is_set() or not self.jobs.empty():
+                def write(row):
+                    line = json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n"
+                    if f.tell() + len(line.encode("utf8")) + 1 > 20_000_000:
+                        raise RuntimeError("diagnostic size limit reached")
+                    f.write(line)
+                while not self.stop.is_set() or not self.jobs.empty() or not self.transitions.empty():
+                    for _ in range(128):
+                        try:
+                            event = self.transitions.get_nowait()
+                        except queue.Empty:
+                            break
+                        write(event)
                     try:
                         frame, row = self.jobs.get(timeout=.1)
                     except queue.Empty:
@@ -324,9 +342,7 @@ class Shadow:
                     self.candidate_match = row["match"] if self.timeline.started is not None else None
                     row["duration_ms"] = round((time.perf_counter() - started)*1000, 3)
                     row["dropped"] = self.dropped
-                    if f.tell() >= 20_000_000:
-                        raise RuntimeError("diagnostic size limit reached")
-                    f.write(json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n")
+                    write(row)
                     self.rows += 1
         except Exception as exc:
             self.failure = type(exc).__name__
@@ -373,6 +389,7 @@ def launch(frames, model_file):
         joined = shadow.close()
         data = {"rows": shadow.rows, "dropped": shadow.dropped, "errors": shadow.errors,
                 "worker_failure": shadow.failure, "worker_joined": joined,
+                "transition_drops": shadow.transition_drops,
                 "model_enabled": classifier is not None, "mode": "shadow"}
         status.write_text(json.dumps(data, indent=2), encoding="utf8")
         if joined:
@@ -383,7 +400,7 @@ def launch(frames, model_file):
             print("AWAKENING V3 SESSION:", archive, data, flush=True)
         else:
             print("Worker did not terminate; raw logs retained.", file=sys.stderr, flush=True)
-    return 0 if joined and shadow.rows and not shadow.failure and not shadow.errors else 2
+    return 0 if joined and shadow.rows and not shadow.failure and not shadow.errors and not shadow.transition_drops else 2
 
 
 def main_cli():
