@@ -155,6 +155,9 @@ class TimelineTests(unittest.TestCase):
     def test_second_local_episode_recovers_stuck_track(self):
         a=Timeline("rules")
         a.step(local(0)); a.step(local(.1))
+        a.step(local(.2,episode=2))
+        self.assertEqual(a.step(local(.4,episode=2)),[])
+        a.step(hud(.7,gauge=5,legacy_glow="PRESENT"))
         a.step(local(1.0,episode=2))
         self.assertEqual(a.step(local(1.4,episode=2)),["TRACKING_LOST","START"])
         self.assertEqual(a.step(local(1.5,match=2,episode=3)),[])
@@ -179,6 +182,25 @@ class WorkerTests(unittest.TestCase):
                 self.assertIsNone(sh.step(None,0,st,None,NS()))
                 self.assertEqual(st.state,"BATTLE")
                 self.assertEqual(sh.hook_failure,"ValueError")
+            finally:
+                self.assertTrue(sh.close())
+
+    def test_model_fault_does_not_poison_rule_timeline(self):
+        class Fake:
+            def analyze(self,frame):
+                return {"gauge":None,"hud_visible":False},{"scores":dict.fromkeys(FEATURES,.9),
+                    "presentation":"awakening","owner_candidate":"local"}
+        with tempfile.TemporaryDirectory() as d:
+            sh=v4.Shadow(Fake(),{},Path(d)/"rows.jsonl")
+            try:
+                with patch.object(v4,"predict",side_effect=ValueError("model fault")):
+                    rows=[local(0),local(.1)]
+                    for row in rows:
+                        sh.analyze(None,row)
+                self.assertEqual(rows[1]["events"]["rules"],["START"])
+                self.assertEqual(rows[1]["events"]["model"],[])
+                self.assertEqual(rows[1]["model_status"],"error")
+                self.assertNotIn("error_type",rows[1])
             finally:
                 self.assertTrue(sh.close())
 
