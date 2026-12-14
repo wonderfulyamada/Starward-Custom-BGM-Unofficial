@@ -7,6 +7,7 @@ PROBE_PERIOD = .20
 MAX_GAP = .60
 MIN_HUD_SECONDS = 1.0
 MIN_SAMPLES = 5
+RECALIBRATE_SECONDS = 8.0
 CLEAR_EVENTS = frozenset(("LOBBY", "BATTLE_END", "BATTLE_START",
                           "MATCH_MATCHING", "MATCH_CONFIRMING", "MATCH_CONFIRMED"))
 
@@ -16,6 +17,7 @@ class StartEvidence:
         self.hint_at = None
         self.first = self.last = self.last_probe = None
         self.count = 0
+        self.invalid_since = None
 
     def clear(self):
         self.__init__()
@@ -38,6 +40,17 @@ class StartEvidence:
             return False
         self.last_probe = t
         return True
+
+    def retry_calibration(self, t, valid):
+        if valid:
+            self.invalid_since = None
+            return False
+        if self.invalid_since is None:
+            self.invalid_since = t
+        if t-self.invalid_since >= RECALIBRATE_SECONDS:
+            self.invalid_since = t
+            return True
+        return False
 
     def observe(self, t, valid):
         if not self.eligible(t) or not valid:
@@ -115,6 +128,10 @@ def install(main, state_class):
             geometry = detector.burst_geometry
             valid = hud_evidence(burst, geometry)
             confirmed = gate.observe(timestamp, valid)
+            if gate.retry_calibration(timestamp, valid):
+                detector.reset_burst_calibration()
+                if logger:
+                    logger.info("battle_recovery recalibrate reason=prolonged_invalid_hud")
             if logger:
                 logger.info("battle_recovery probe hint_age=%.3f hud=%s classification=%s gauge=%s geometry=%s consecutive=%s confirmed=%s",
                             timestamp-gate.hint_at, getattr(burst,"hud_observable",False),
