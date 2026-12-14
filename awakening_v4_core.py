@@ -217,6 +217,7 @@ class Timeline:
         self.started = None
         self.last_activity = None
         self.active_seen = False
+        self.cutin_cleared = False
         self.end_count = 0
 
     def step(self, row):
@@ -233,7 +234,8 @@ class Timeline:
         # ML may veto a rule candidate, never silently fall back if unavailable.
         if self.mode == "model":
             valid_local = valid_local and row.get("model_status") == "scored" and row.get("local_model_score", 0) >= .70
-        onset = bool(row["armed"] and episode is not None and episode != self.consumed and valid_local)
+        onset = bool(row["armed"] and episode is not None and episode != self.consumed and valid_local
+                     and (self.started is None or self.cutin_cleared))
         if not onset or gap > ONSET_GAP or self.pending != episode:
             self.count = 0
         self.pending = episode if onset else None
@@ -246,12 +248,15 @@ class Timeline:
             result.append("START")
             self.started, self.last_activity = t, t
             self.consumed, self.active_seen, self.end_count = episode, False, 0
+            self.cutin_cleared = False
             self.pending, self.count = None, 0
             return result
         if self.started is None:
             return result
         visible = (row.get("hud_visible") is True and row.get("legacy_hud") is True
                    and row.get("presentation") == "unknown" and not row.get("error_type"))
+        if visible:
+            self.cutin_cleared = True
         gauge, glow = row.get("gauge"), row.get("legacy_glow")
         # Glow alone is an alternative observation when OCR misses the positive number.
         activity = visible and (glow == "PRESENT" or (type(gauge) is int and 0 < gauge <= 100))
