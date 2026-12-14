@@ -162,14 +162,17 @@ class Sampler:
         self.last = None
         self.armed_until = -math.inf
         self.prev_signal = False
+        self.last_activation = None
+        self.episode = 0
 
-    def select(self, t, state):
+    def select(self, t, state, candidate_match=None):
         active = state.state in (state.BATTLE, state.READY, state.AWAKENING)
         active = active and not getattr(state, "_visual_match_closed", False)
         if state is not self.state_object or not active:
             self.state_object = state
             self.in_match, self.prev_signal = False, False
             self.last, self.armed_until = None, -math.inf
+            self.last_activation = None
         if not active:
             return None
         if not self.in_match:
@@ -180,22 +183,88 @@ class Sampler:
         held = enabled and bool(getattr(assist, "active", False))
         recent = enabled and bool(getattr(assist, "recent", False))
         signal = held or recent
-        if signal and not self.prev_signal:
+        marker = getattr(assist, "last_combo_activation", None)
+        if signal and (not self.prev_signal or (marker is not None and marker != self.last_activation)):
             self.armed_until = t + 2.0
+            self.episode += 1
+        self.last_activation = marker
         self.prev_signal = signal
         armed = t <= self.armed_until
-        period = .05 if armed else .20 if state.state == state.AWAKENING else .5
+        tracking = state.state == state.AWAKENING or candidate_match == self.match
+        period = .05 if armed else .20 if tracking else .5
         if self.last is not None and t >= self.last and t - self.last + 1e-9 < period:
             return None
         self.last = t
         return {"t": float(t), "match": self.match, "state": str(state.state),
-                "input_held": held, "input_recent": recent, "armed": armed}
+                "input_held": held, "input_recent": recent, "armed": armed,
+                "episode": self.episode}
+
+
+class TemporalEvidence:
+    """Independent candidate timeline; uncertain frames cannot prove an end."""
+    def __init__(self):
+        self.match = None
+        self.episode = None
+        self.last = None
+        self.local_count = self.end_count = 0
+        self.started = None
+        self.positive_gauge = False
+        self.consumed = None
+
+    def step(self, row):
+        t, match, episode = row["t"], row["match"], row["episode"]
+        if match != self.match:
+            self.__init__()
+            self.match = match
+        if episode != self.episode:
+            self.episode = episode
+            self.local_count = 0
+        if self.last is not None and t <= self.last:
+            self.local_count = self.end_count = 0
+            return None
+        gap = math.inf if self.last is None else t - self.last
+        if gap > .35:
+            self.local_count = 0
+        if gap > .8:
+            self.end_count = 0
+        self.last = t
+        if self.started is None:
+            scores = row.get("scores", {})
+            owner = row.get("owner_candidate")
+            presentation = row.get("presentation")
+            foreign = owner in ("enemy", "partner") or presentation == "partner_motion"
+            score = row.get("local_model_score")
+            fixed = presentation == "awakening" and owner == "local"
+            learned = score is not None and score >= THRESHOLD and scores.get("diagonal_text", 0) >= .55
+            local = row["armed"] and episode != self.consumed and not foreign and (fixed if score is None else learned)
+            self.local_count = self.local_count + 1 if local else 0
+            if self.local_count >= 2:
+                self.started, self.consumed = t, episode
+                self.positive_gauge = False
+                self.local_count = self.end_count = 0
+                return "START_CANDIDATE"
+            return None
+        visible = (row.get("hud_visible") is True and row.get("legacy_hud") is True
+                   and row.get("presentation") == "unknown")
+        gauge = row.get("gauge")
+        if visible and type(gauge) is int and gauge > 0:
+            self.positive_gauge = True
+        end = (visible and self.positive_gauge and t - self.started >= 1.5
+               and type(gauge) is int and gauge == 0 and row.get("legacy_glow") == "ABSENT")
+        self.end_count = self.end_count + 1 if end else 0
+        if self.end_count >= 3:
+            self.started = None
+            self.end_count = 0
+            return "END_CANDIDATE"
+        return None
 
 
 class Shadow:
     def __init__(self, model, classifier, path):
         self.model, self.classifier, self.path = model, classifier, Path(path)
         self.sampler = Sampler()
+        self.timeline = TemporalEvidence()
+        self.candidate_match = None
         self.jobs = queue.Queue(maxsize=1)
         self.stop = threading.Event()
         self.rows = self.dropped = self.errors = 0
@@ -206,7 +275,7 @@ class Shadow:
     def step(self, frame, timestamp, state, scores, burst):
         if self.failure is not None:
             return None
-        row = self.sampler.select(timestamp, state)
+        row = self.sampler.select(timestamp, state, self.candidate_match)
         if row is not None:
             row["legacy_classification"] = getattr(burst, "classification", None)
             row["legacy_glow"] = getattr(burst, "glow_classification", None)
@@ -251,6 +320,8 @@ class Shadow:
                     except Exception as exc:
                         self.errors += 1
                         row["error_type"] = type(exc).__name__
+                    row["temporal_candidate"] = self.timeline.step(row)
+                    self.candidate_match = row["match"] if self.timeline.started is not None else None
                     row["duration_ms"] = round((time.perf_counter() - started)*1000, 3)
                     row["dropped"] = self.dropped
                     if f.tell() >= 20_000_000:
@@ -312,7 +383,7 @@ def launch(frames, model_file):
             print("AWAKENING V3 SESSION:", archive, data, flush=True)
         else:
             print("Worker did not terminate; raw logs retained.", file=sys.stderr, flush=True)
-    return 0 if shadow.rows and not shadow.failure and not shadow.errors else 2
+    return 0 if joined and shadow.rows and not shadow.failure and not shadow.errors else 2
 
 
 def main_cli():
