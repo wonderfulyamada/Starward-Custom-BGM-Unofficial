@@ -89,6 +89,7 @@ def train(frames, labels, destination):
     from bgm_research_v2.gauge_reader import load_frame
     labels = Path(labels)
     rows, seen = [], set()
+    excluded_unassigned = 0
     for line in labels.read_text(encoding="utf-8-sig").splitlines():
         if not line.strip():
             continue
@@ -97,6 +98,9 @@ def train(frames, labels, destination):
         if y is None:
             continue
         group, name = row["evaluation_group"], row["frame_id"]
+        if group == "unassigned":
+            excluded_unassigned += 1
+            continue
         if group not in REFERENCE_GROUPS or not (name.startswith("frame-") and
                 len(name) == 18 and name[6:14].isdigit() and name.endswith(".png")):
             raise ValueError("unexpected research group or frame id")
@@ -126,7 +130,8 @@ def train(frames, labels, destination):
                 result.append((group, y, v, int(presentation == "awakening" and owner == "local")))
         return result
     report = {"scope": "historical same-capture group holdout, not independent match validation",
-              "unit": "labeled frame, not event", "labeled": len(rows), "folds": []}
+              "unit": "labeled frame, not event", "labeled": len(rows),
+              "excluded_unassigned": excluded_unassigned, "folds": []}
     for group in groups:
         # All training and validation features use only the other groups' references.
         # The held-out group's geometry templates never enter this fold.
@@ -407,7 +412,7 @@ def main_cli():
     p = argparse.ArgumentParser(description=__doc__)
     research = Path.home() / "Documents/Codex/2026-12-02/project-starward-custom-bgm-unofficial-working"
     p.add_argument("--frames", type=Path, default=research / "work/unified-diagnostic-session-20261202-03/capture/frames")
-    p.add_argument("--labels", type=Path, default=research / "outputs/starward-session-analysis/frame-labels.jsonl")
+    p.add_argument("--labels", type=Path, default=research / "outputs/starward-session-analysis/manual-visual-labels.jsonl")
     p.add_argument("--model", type=Path)
     p.add_argument("--train", action="store_true")
     a = p.parse_args()
