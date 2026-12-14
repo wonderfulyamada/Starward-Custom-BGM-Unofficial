@@ -36,8 +36,8 @@ def evaluate(rows, truth, tolerance=1.0):
     if len(set(gold)) != len(gold):
         raise ValueError("duplicate gold event")
     starts = [r for r in rows if r.get("type") == "session_start"]
-    if len(starts) != 1:
-        raise ValueError("expected exactly one session")
+    if len(starts) != 1 or not starts[0].get("session") or truth.get("session") != starts[0]["session"]:
+        raise ValueError("manual labels must identify the exact session")
     candidates = {"legacy": [], "rules": [], "model": []}
     lost = {"rules":0,"model":0}
     for row in rows:
@@ -53,7 +53,17 @@ def evaluate(rows, truth, tolerance=1.0):
                     lost[mode] += int(covered(row["match"],row["t"]))
                 elif kind in ("START","END"):
                     candidates[mode].append((row["match"],kind,row["t"]))
-    report = {"tolerance_seconds": tolerance, "coverage":truth["coverage"],
+    edges = {(r["match"],r["episode"]) for r in rows if r.get("type")=="input_edge" and covered(r["match"],r["t"])}
+    armed = {(r["match"],r["episode"]) for r in rows if r.get("armed")}
+    def latency(field):
+        values=sorted(float(r[field]) for r in rows if field in r and math.isfinite(float(r[field])))
+        if not values:
+            return None
+        return {"n":len(values),"median":values[(len(values)-1)//2],
+                "p95":values[math.ceil(.95*len(values))-1],"max":values[-1]}
+    report = {"session":starts[0]["session"],"tolerance_seconds": tolerance, "coverage":truth["coverage"],
+              "input_edges_in_coverage":len(edges), "input_edges_without_armed_sample":len(edges-armed),
+              "processing_ms":latency("duration_ms"),"queue_age_ms":latency("queue_age_ms"),
               "source":"declared manual video review; independence is not automatically verified",
               "results":{}}
     for mode,pred in candidates.items():
@@ -96,17 +106,29 @@ def main():
     p.add_argument("labels",type=Path)
     p.add_argument("--tolerance",type=float,default=1.)
     a=p.parse_args()
+    status = None
     if a.session.suffix.lower()==".zip":
         with zipfile.ZipFile(a.session) as z:
             names=[n for n in z.namelist() if n.endswith(".jsonl")]
             if len(names)!=1 or z.getinfo(names[0]).file_size>21_000_000:
                 raise ValueError("invalid session archive")
             raw=z.read(names[0]).decode("utf8")
+            status_names=[n for n in z.namelist() if n.endswith(".json")]
+            if len(status_names)!=1 or z.getinfo(status_names[0]).file_size>100_000:
+                raise ValueError("invalid session status")
+            status=json.loads(z.read(status_names[0]))
     else:
         raw=a.session.read_text(encoding="utf8")
     rows=[json.loads(s) for s in raw.splitlines() if s.strip()]
     truth=json.loads(a.labels.read_text(encoding="utf-8-sig"))
-    print(json.dumps(evaluate(rows,truth,a.tolerance),indent=2,allow_nan=False))
+    report=evaluate(rows,truth,a.tolerance)
+    report["session_status"]=status
+    report["quality_warning"] = (None if status and status.get("session")==report["session"]
+        and status.get("worker_joined") and status.get("rows")
+        and not any(status.get(k) for k in ("errors","transition_drops","input_journal_drops",
+                                            "input_faults","hook_failure","worker_failure"))
+        else "missing or incomplete capture status; not suitable for promotion")
+    print(json.dumps(report,indent=2,allow_nan=False))
 
 
 if __name__=="__main__":
